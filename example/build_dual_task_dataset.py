@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-双任务离线数据集构建脚本 (build_dual_task_dataset.py)
-包含: 特征哈希映射 (45维)、无效样本清洗、Delta特征对数归一化
+双任务离线数据集构建脚本 (单进程平稳版 + 半精度省空间 + 干净日志)
 """
 
 import os
@@ -12,16 +11,17 @@ from networkx.readwrite import json_graph
 from torch_geometric.data import HeteroData
 import logging
 from tqdm import tqdm
-import hashlib
+import gc
+from sentence_transformers import SentenceTransformer
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
 logger = logging.getLogger(__name__)
 
 
 class DualTaskDatasetBuilder:
-    def __init__(self, graphs_dir: str = "output_graphs", output_file: str = "dual_task_dataset.pt"):
+    def __init__(self, graphs_dir: str = "output_graphs", output_file: str = "dual_task_dataset"):
         self.graphs_dir = graphs_dir
-        self.output_file = output_file
+        self.output_file_prefix = output_file.replace('.pt', '')
 
         self.packer_labels = {
             'cj_origin': 0, 'cj_benign': 0,
@@ -41,63 +41,81 @@ class DualTaskDatasetBuilder:
             'injection', 'anti_analysis', 'system', 'synchronization', 'unknown'
         ]
 
+        self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        logger.info(f"正在加载 NLP 语义模型，当前计算设备: {self.device}")
+        self.text_encoder = SentenceTransformer('all-MiniLM-L6-v2', device=self.device)
+        self.text_cache = {}
+
+        self.origin_stats_cache = {}
+
     def load_nx_graph(self, filepath: str) -> nx.DiGraph:
         with open(filepath, 'r', encoding='utf-8') as f:
-            # 【加入 edges="links" 消除未来的版本报错警告】
             return json_graph.node_link_graph(json.load(f), edges="links")
 
-    def calculate_delta(self, origin_graph: nx.DiGraph, packed_graph: nx.DiGraph) -> torch.Tensor:
-        """计算打包前后的行为演化特征 Delta，并进行对数归一化防梯度爆炸"""
-        if origin_graph is None:
-            return torch.zeros(8, dtype=torch.float)
+    def precompute_origin_stats(self):
+        logger.info("正在预计算 cj_origin 图的统计特征，避免重复解析 I/O...")
+        origin_base = os.path.join(self.graphs_dir, 'cj_origin')
+        if not os.path.exists(origin_base):
+            return
+
+        for family in os.listdir(origin_base):
+            family_dir = os.path.join(origin_base, family)
+            for file in os.listdir(family_dir):
+                sample_hash = file.split('.')[0]
+                graph = self.load_nx_graph(os.path.join(family_dir, file))
+
+                def count_nodes(g, ntype):
+                    return sum(1 for n, d in g.nodes(data=True) if d.get('node_type') == ntype)
+
+                self.origin_stats_cache[sample_hash] = {
+                    'num_nodes': graph.number_of_nodes(),
+                    'num_edges': graph.number_of_edges(),
+                    'api': count_nodes(graph, 'api'),
+                    'process': count_nodes(graph, 'process'),
+                    'file': count_nodes(graph, 'file'),
+                    'registry': count_nodes(graph, 'registry'),
+                }
+                del graph
+        logger.info(f"预计算完毕，共缓存了 {len(self.origin_stats_cache)} 个原始样本的拓扑状态。")
+
+    def calculate_delta(self, sample_hash: str, packed_graph: nx.DiGraph) -> torch.Tensor:
+        origin_stat = self.origin_stats_cache.get(sample_hash)
+
+        if not origin_stat:
+            return torch.zeros(8, dtype=torch.float16)
 
         def count_nodes(g, ntype):
             return sum(1 for n, d in g.nodes(data=True) if d.get('node_type') == ntype)
 
         delta_vector = [
-            float(packed_graph.number_of_nodes() - origin_graph.number_of_nodes()),
-            float(packed_graph.number_of_edges() - origin_graph.number_of_edges()),
-            float(count_nodes(packed_graph, 'api') - count_nodes(origin_graph, 'api')),
-            float(count_nodes(packed_graph, 'process') - count_nodes(origin_graph, 'process')),
-            float(count_nodes(packed_graph, 'file') - count_nodes(origin_graph, 'file')),
-            float(count_nodes(packed_graph, 'registry') - count_nodes(origin_graph, 'registry')),
+            float(packed_graph.number_of_nodes() - origin_stat['num_nodes']),
+            float(packed_graph.number_of_edges() - origin_stat['num_edges']),
+            float(count_nodes(packed_graph, 'api') - origin_stat['api']),
+            float(count_nodes(packed_graph, 'process') - origin_stat['process']),
+            float(count_nodes(packed_graph, 'file') - origin_stat['file']),
+            float(count_nodes(packed_graph, 'registry') - origin_stat['registry']),
             0.0, 0.0
         ]
 
         delta_tensor = torch.tensor(delta_vector, dtype=torch.float)
-        # 对数归一化
-        delta_normalized = torch.sign(delta_tensor) * torch.log1p(torch.abs(delta_tensor))
-        return delta_normalized
-
-    def hash_string_to_vector(self, s: str, dim: int = 32) -> list:
-        """将字符串哈希映射为固定维度的浮点向量"""
-        if not s or s == 'unknown':
-            return [0.0] * dim
-        h = hashlib.md5(str(s).encode('utf-8')).digest()
-        vec = [(b / 127.5) - 1.0 for b in h]
-        if len(vec) >= dim:
-            return vec[:dim]
-        else:
-            repeats = (dim // len(vec)) + 1
-            return (vec * repeats)[:dim]
+        # 转换为 float16 节省空间
+        return (torch.sign(delta_tensor) * torch.log1p(torch.abs(delta_tensor))).to(torch.float16)
 
     def encode_nodes(self, graph: nx.DiGraph, n_type: str, nodes: list) -> torch.Tensor:
-        """生成 45 维节点特征"""
+        if not nodes:
+            return torch.empty((0, 397), dtype=torch.float16)
+
         features = []
+        semantic_texts = []
+
         for n in nodes:
             attr = graph.nodes[n]
-
-            # 1. 拓扑特征 (3 维)
             deg_feats = [float(graph.degree(n)), float(graph.in_degree(n)), float(graph.out_degree(n))]
-
-            # 2. 类别特征 (10 维)
             cat_feats = [0.0] * 10
             if n_type == 'api':
                 cat = attr.get('category', 'unknown')
                 cat_feats = [1.0 if c == cat else 0.0 for c in self.api_categories]
 
-            # 3. 语义哈希特征 (32 维)
-            # 【关键修复：这一块已经向左取消了缩进，和上面的 if n_type == 'api' 彻底平齐！】
             semantic_str = ""
             if n_type == 'api':
                 semantic_str = attr.get('api_name', '')
@@ -114,22 +132,28 @@ class DualTaskDatasetBuilder:
             elif n_type == 'memory':
                 semantic_str = str(attr.get('address', ''))
 
-            semantic_feats = self.hash_string_to_vector(semantic_str, dim=32)
+            semantic_texts.append(semantic_str)
+            features.append(cat_feats + deg_feats)
 
-            # 4. 拼接: 32 + 10 + 3 = 45
-            node_feat = semantic_feats + cat_feats + deg_feats
-            features.append(node_feat)
+        unseen_texts = list(set([text for text in semantic_texts if text not in self.text_cache]))
+        if unseen_texts:
+            new_embeddings = self.text_encoder.encode(unseen_texts, show_progress_bar=False, batch_size=128)
+            for text, emb in zip(unseen_texts, new_embeddings):
+                self.text_cache[text] = emb.tolist()
 
-        if not features:
-            return torch.empty((0, 45), dtype=torch.float)
-        return torch.tensor(features, dtype=torch.float)
+        final_features = []
+        for i, text in enumerate(semantic_texts):
+            full_feat = self.text_cache[text] + features[i]
+            final_features.append(full_feat)
+
+        # 转换为 float16 半精度，体积直接缩小 50%
+        return torch.tensor(final_features, dtype=torch.float16)
 
     def build_pyg_data(self, packed_graph: nx.DiGraph, delta_feat: torch.Tensor, packer_id: int,
                        family_id: int) -> HeteroData:
         data = HeteroData()
         node_mappings = {ntype: {} for ntype in self.supported_node_types}
 
-        # 1. 节点特征
         for ntype in self.supported_node_types:
             nodes = [n for n, d in packed_graph.nodes(data=True) if d.get('node_type') == ntype]
             for i, n in enumerate(nodes):
@@ -137,7 +161,6 @@ class DualTaskDatasetBuilder:
             data[ntype].x = self.encode_nodes(packed_graph, ntype, nodes)
             data[ntype].num_nodes = len(nodes)
 
-        # 2. 边特征
         edges_dict = {}
         for u, v, edata in packed_graph.edges(data=True):
             u_type = packed_graph.nodes[u].get('node_type', 'unknown')
@@ -155,7 +178,6 @@ class DualTaskDatasetBuilder:
                 torch.tensor(indices['dst'], dtype=torch.long)
             ], dim=0)
 
-        # 3. 双标签分配与 Delta 挂载
         data.y_packer = torch.tensor([packer_id], dtype=torch.long)
         data.y_family = torch.tensor([family_id], dtype=torch.long)
         data.delta = delta_feat.unsqueeze(0)
@@ -163,52 +185,59 @@ class DualTaskDatasetBuilder:
         return data
 
     def build(self):
+        self.precompute_origin_stats()
+
         dataset_list = []
+        total_samples = 0
+        chunk_idx = 0
+        CHUNK_SIZE = 3000
 
-        origin_graphs = {}
-        origin_base = os.path.join(self.graphs_dir, 'cj_origin')
-        if os.path.exists(origin_base):
-            for family in os.listdir(origin_base):
-                origin_graphs[family] = {}
-                family_dir = os.path.join(origin_base, family)
-                for file in os.listdir(family_dir):
-                    sample_hash = file.split('.')[0]
-                    origin_graphs[family][sample_hash] = os.path.join(family_dir, file)
-
+        # 组装有效的任务队列，过滤掉不存在的文件夹
+        valid_tasks = []
         for packer_name, packer_id in self.packer_labels.items():
-            packer_dir = os.path.join(self.graphs_dir, packer_name)
-            if not os.path.exists(packer_dir):
-                continue
-
             for family_name, family_id in self.family_labels.items():
-                family_dir = os.path.join(packer_dir, family_name)
-                if not os.path.exists(family_dir):
+                if packer_name == 'cj_benign' and family_name != 'benign': continue
+                if packer_name != 'cj_benign' and family_name == 'benign': continue
+
+                family_dir = os.path.join(self.graphs_dir, packer_name, family_name)
+                if os.path.exists(family_dir):
+                    valid_tasks.append((packer_name, family_name, packer_id, family_id, family_dir))
+
+        for task in valid_tasks:
+            packer_name, family_name, packer_id, family_id, family_dir = task
+
+            files = [f for f in os.listdir(family_dir) if f.endswith('.json')]
+            logger.info(f"转换数据: {packer_name}/{family_name} ({len(files)} 样本)")
+
+            for file in tqdm(files, desc=f"{packer_name}-{family_name}"):
+                sample_hash = file.split('.')[0]
+                packed_graph = self.load_nx_graph(os.path.join(family_dir, file))
+
+                api_count = sum(1 for n, d in packed_graph.nodes(data=True) if d.get('node_type') == 'api')
+                if api_count < 10:
+                    del packed_graph
                     continue
 
-                files = [f for f in os.listdir(family_dir) if f.endswith('.json')]
-                logger.info(f"转换数据: {packer_name}/{family_name} ({len(files)} 样本)")
+                delta_feat = self.calculate_delta(sample_hash, packed_graph)
+                pyg_data = self.build_pyg_data(packed_graph, delta_feat, packer_id, family_id)
+                dataset_list.append(pyg_data)
+                total_samples += 1
 
-                for file in tqdm(files, desc=f"{packer_name}-{family_name}"):
-                    sample_hash = file.split('.')[0]
-                    packed_graph = self.load_nx_graph(os.path.join(family_dir, file))
+                del packed_graph
 
-                    # 【核心数据清洗】：过滤掉 API 过少（小于 10 个）的失效样本
-                    api_count = sum(1 for n, d in packed_graph.nodes(data=True) if d.get('node_type') == 'api')
-                    if api_count < 10:
-                        continue
+                if len(dataset_list) >= CHUNK_SIZE:
+                    save_path = f"{self.output_file_prefix}_part{chunk_idx}.pt"
+                    torch.save(dataset_list, save_path)
+                    logger.info(f"==> 达到分块阈值，已保存分支数据集至: {save_path} (释放内存)")
+                    dataset_list.clear()
+                    gc.collect()
+                    chunk_idx += 1
 
-                    origin_graph = None
-                    if packer_name not in ['cj_origin', 'cj_benign']:
-                        origin_path = origin_graphs.get(family_name, {}).get(sample_hash)
-                        if origin_path:
-                            origin_graph = self.load_nx_graph(origin_path)
+        if dataset_list:
+            save_path = f"{self.output_file_prefix}_part{chunk_idx}.pt"
+            torch.save(dataset_list, save_path)
 
-                    delta_feat = self.calculate_delta(origin_graph, packed_graph)
-                    pyg_data = self.build_pyg_data(packed_graph, delta_feat, packer_id, family_id)
-                    dataset_list.append(pyg_data)
-
-        torch.save(dataset_list, self.output_file)
-        logger.info(f"双任务数据集构建成功，共保存 {len(dataset_list)} 个 45维特征 样本至 {self.output_file}！")
+        logger.info(f"全部构建成功，共处理 {total_samples} 个有效样本！分布在 {chunk_idx + 1} 个半精度块文件中。")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import logging
 import random
 import os
 import argparse
+import glob
 
 from model import ConditionedDualTaskHeteroGNN
 
@@ -64,14 +65,25 @@ def main(args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     logger.info(f"Using device: {device}")
 
-    # dataset_path = "dual_task_dataset.pt"
-    dataset_path = r"C:\data\code\analyse\example\dual_task_dataset.pt"
-    if not os.path.exists(dataset_path):
-        logger.error(f"找不到数据集文件 {dataset_path}！")
+    # 【核心修复：动态加载分块文件，取代单一大文件】
+    source_dir = r"C:\data\code\analyse\example"  # 替换为你的分块文件实际所在目录
+    pt_files = glob.glob(os.path.join(source_dir, "dual_task_dataset_part*.pt"))
+
+    if not pt_files:
+        logger.error(f"找不到任何分块数据集文件！请检查路径：{source_dir}")
         return
 
-    logger.info("正在加载数据集...")
-    dataset = torch.load(dataset_path, weights_only=False)
+    pt_files.sort()
+    logger.info(f"找到 {len(pt_files)} 个数据分块，正在无缝加载到内存中...")
+
+    dataset = []
+    for file_path in pt_files:
+        logger.info(f"  └─ 加载: {os.path.basename(file_path)}")
+        part_data = torch.load(file_path, weights_only=False)
+        dataset.extend(part_data)
+
+    logger.info(f"数据集全部加载完毕，共 {len(dataset)} 个样本。")
+
     random.shuffle(dataset)
 
     num_samples = len(dataset)
@@ -112,7 +124,7 @@ def main(args):
     criterion_packer = nn.CrossEntropyLoss()
     criterion_family = nn.CrossEntropyLoss()
 
-    epochs = 200
+    epochs = 100
     best_val_loss = float('inf')
 
     logger.info("================ 开始训练 ================")

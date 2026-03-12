@@ -84,7 +84,8 @@ class GraphExtractionPipeline:
             # 将提取到的所有异构信息喂给建图器
             graph = self.graph_builder.build_sample_graph(
                 sample_hash=sample_path.name,
-                api_calls=api_calls[:500],  # 截断前500个API防止图过大爆炸
+                # api_calls=api_calls[:500],  # 截断前500个API防止图过大爆炸
+                api_calls=api_calls,  # 截断前500个API防止图过大爆炸
                 network_connections=network_events,
                 file_infos=file_infos,
                 sample_info=sample_info,
